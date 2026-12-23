@@ -1,0 +1,5 @@
+2026-12-23T10:00:01Z INFO  server started on port 8080
+2026-12-23T10:01:14Z WARN  slow query took 142ms (table=orders)
+2026-12-23T10:02:45Z ERROR connection timeout to 10.0.4.12:5432
+2026-12-23T10:03:09Z INFO  request id=<req-991> status=200
+2026-12-23T10:04:22Z ERROR auth failed for user=alice
