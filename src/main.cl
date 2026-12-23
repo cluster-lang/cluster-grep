@@ -5,34 +5,126 @@ import std.strings
 import src.grep_engine
 
 fn print_usage():
-    put "cluster-grep 1.0.0 - Zero-Dependency Pure-Cluster Fast Code Search (rg-compatible)"
+    put "cluster-grep 1.1.0 - Zero-Dependency Pure-Cluster Fast Code Search (rg-compatible)"
     put ""
     put "USAGE:"
     put "  cluster-grep [OPTIONS] <PATTERN> [PATH...]"
-    put "  cluster-grep --files [PATH...] [-g <glob>] [--hidden] [--no-ignore]"
+    put "  cluster-grep [OPTIONS] -e <PAT1> [-e <PAT2>...] [PATH...]"
+    put "  cluster-grep --files [PATH...] [-t <type>] [-g <glob>]"
     put ""
     put "OPTIONS:"
-    put "  -i, --ignore-case         Case-insensitive search"
-    put "  -F, --fixed-strings       Treat PATTERN as literal string (fast ptr scan)"
-    put "  -w, --word-regexp         Match whole words only"
-    put "  -v, --invert-match        Select non-matching lines"
-    put "  -n, --line-number         Show line numbers (default when searching files)"
-    put "  -c, --count               Print matching line count per file"
-    put "  -l, --files-with-matches  Print only filenames with matches"
-    put "  -o, --only-matching       Print only matched substring(s)"
-    put "  -A <N>                    Print N lines after each match"
-    put "  -B <N>                    Print N lines before each match"
-    put "  -C <N>                    Print N lines before and after each match"
-    put "  -g, --glob <PATTERN>      Include or exclude (!pat) files by glob"
-    put "  -a, --text                Search binary files as text"
-    put "  --hidden                  Search hidden files and directories"
-    put "  --no-ignore               Do not skip .gitignore / .git / node_modules"
-    put "  --files                   List searchable files without searching"
-    put "  --json                    Emit JSON Lines match records"
-    put "  --stats                   Print scan summary statistics"
-    put "  --color <auto|always|never>  Highlight matches (default: auto)"
-    put "  -V, --version             Print version"
-    put "  -h, --help                Print help"
+    put "  -e, --regexp <PAT>          Add search pattern (repeatable)"
+    put "  -f, --file <FILE>           Read patterns (one per line) from file"
+    put "  -r, --replace <TEXT>        Replace matches in output ($0 = full match)"
+    put "  --write                     Apply -r replacement in-place to matched files"
+    put "  -i, --ignore-case           Case-insensitive search"
+    put "  -s, --case-sensitive        Case-sensitive search (overrides -i / -S)"
+    put "  -S, --smart-case            Case-insensitive if pattern has no uppercase"
+    put "  -F, --fixed-strings         Treat pattern(s) as literal strings (BMH fast path)"
+    put "  -w, --word-regexp           Match whole words only"
+    put "  -v, --invert-match          Select non-matching lines"
+    put "  -n, --line-number           Show line numbers"
+    put "  -H, --with-filename         Print filename for each match"
+    put "  --no-filename               Suppress filename prefix"
+    put "  --heading                   Group matches under file header"
+    put "  -c, --count                 Print matching line count per file"
+    put "  -l, --files-with-matches    Print only filenames with matches"
+    put "  -o, --only-matching         Print only matched substring(s)"
+    put "  -q, --quiet                 Suppress output; exit 0 on first match"
+    put "  -m, --max-count <N>         Stop after N matching lines per file"
+    put "  -A <N> / -B <N> / -C <N>    After / Before / Context lines"
+    put "  -t, --type <TYPE>           Search only files matching language type"
+    put "  -T, --type-not <TYPE>       Exclude files matching language type"
+    put "  --type-list                 Show supported -t language types"
+    put "  -g, --glob <PATTERN>        Include or exclude (!pat) files by glob"
+    put "  --max-filesize <SIZE>       Skip files larger than SIZE (e.g. 500K, 10M)"
+    put "  -a, --text                  Search binary files as text"
+    put "  --hidden                    Search hidden files and directories"
+    put "  --no-ignore                 Do not skip .gitignore / .git / node_modules"
+    put "  -u / -uu / -uuu             Unrestricted level (1=no-ignore, 2=+hidden, 3=+binary)"
+    put "  --sort path                 Sort discovered files by path"
+    put "  --files                     List searchable files without searching"
+    put "  --json                      Emit JSON Lines match records"
+    put "  --stats                     Print scan summary statistics"
+    put "  --color <auto|always|never> Highlight matches (default: auto)"
+    put "  -V, --version               Print version"
+    put "  -h, --help                  Print help"
+
+fn cg_print_types():
+    put "cl:   *.cl, *.zk"
+    put "c:    *.c, *.h"
+    put "cpp:  *.cpp, *.cc, *.cxx, *.hpp, *.hh"
+    put "rust: *.rs"
+    put "py:   *.py, *.pyi"
+    put "js:   *.js, *.mjs, *.cjs, *.jsx"
+    put "ts:   *.ts, *.mts, *.tsx"
+    put "go:   *.go"
+    put "sh:   *.sh, *.bash, *.zsh"
+    put "sql:  *.sql"
+    put "md:   *.md, *.markdown"
+    put "json: *.json, *.jsonl"
+    put "yaml: *.yml, *.yaml"
+    put "toml: *.toml"
+    put "html: *.html, *.htm"
+    put "css:  *.css, *.scss"
+    put "txt:  *.txt"
+
+fn cg_type_matches(t: string, name: string) -> int:
+    if t == "cl":
+        return if cg_glob_match("*.cl", name) == 1 or cg_glob_match("*.zk", name) == 1: 1 else: 0
+    if t == "c":
+        return if cg_glob_match("*.c", name) == 1 or cg_glob_match("*.h", name) == 1: 1 else: 0
+    if t == "cpp":
+        return if cg_glob_match("*.cpp", name) == 1 or cg_glob_match("*.cc", name) == 1 or cg_glob_match("*.cxx", name) == 1 or cg_glob_match("*.hpp", name) == 1: 1 else: 0
+    if t == "rust" or t == "rs":
+        return cg_glob_match("*.rs", name)
+    if t == "py":
+        return if cg_glob_match("*.py", name) == 1 or cg_glob_match("*.pyi", name) == 1: 1 else: 0
+    if t == "js":
+        return if cg_glob_match("*.js", name) == 1 or cg_glob_match("*.mjs", name) == 1 or cg_glob_match("*.jsx", name) == 1: 1 else: 0
+    if t == "ts":
+        return if cg_glob_match("*.ts", name) == 1 or cg_glob_match("*.tsx", name) == 1: 1 else: 0
+    if t == "go":
+        return cg_glob_match("*.go", name)
+    if t == "sh":
+        return if cg_glob_match("*.sh", name) == 1 or cg_glob_match("*.bash", name) == 1 or cg_glob_match("*.zsh", name) == 1: 1 else: 0
+    if t == "sql":
+        return cg_glob_match("*.sql", name)
+    if t == "md":
+        return if cg_glob_match("*.md", name) == 1 or cg_glob_match("*.markdown", name) == 1: 1 else: 0
+    if t == "json":
+        return if cg_glob_match("*.json", name) == 1 or cg_glob_match("*.jsonl", name) == 1: 1 else: 0
+    if t == "yaml":
+        return if cg_glob_match("*.yml", name) == 1 or cg_glob_match("*.yaml", name) == 1: 1 else: 0
+    if t == "toml":
+        return cg_glob_match("*.toml", name)
+    if t == "html":
+        return if cg_glob_match("*.html", name) == 1 or cg_glob_match("*.htm", name) == 1: 1 else: 0
+    if t == "css":
+        return if cg_glob_match("*.css", name) == 1 or cg_glob_match("*.scss", name) == 1: 1 else: 0
+    if t == "txt":
+        return cg_glob_match("*.txt", name)
+    return 0
+
+fn cg_parse_size(s: string) -> int:
+    n := len(s)
+    if n == 0:
+        return 0
+    last := cg_lower_byte(byte_at(s, n - 1))
+    if last == 107:
+        return int(substring(s, 0, n - 1)) * 1024
+    if last == 109:
+        return int(substring(s, 0, n - 1)) * 1048576
+    if last == 103:
+        return int(substring(s, 0, n - 1)) * 1073741824
+    return int(s)
+
+fn cg_esc() -> string:
+    b := mem_alloc(2)
+    ptr_write_u8(b, 27)
+    s := str_from_parts(b, 1)
+    mem_free(b)
+    return s
 
 fn cg_json_escape(s: string) -> string:
     n := len(s)
@@ -115,7 +207,23 @@ fn cg_matches_ignore(name: string, rel: string, &pats: vector[string]) -> int:
         i = i + 1
     return 0
 
-fn cg_glob_allowed(name: string, rel: string, &globs: vector[string]) -> int:
+fn cg_file_allowed(name: string, rel: string, &globs: vector[string], &inc_types: vector[string], &exc_types: vector[string]) -> int:
+    mut ti := 0
+    while ti < list_size(exc_types):
+        if cg_type_matches(exc_types[(ti)], name) == 1:
+            return 0
+        ti = ti + 1
+    if list_size(inc_types) > 0:
+        mut tok := 0
+        ti = 0
+        while ti < list_size(inc_types):
+            if cg_type_matches(inc_types[(ti)], name) == 1:
+                tok = 1
+                break
+            ti = ti + 1
+        if tok == 0:
+            return 0
+
     mut has_inc := 0
     mut inc_ok := 0
     mut i := 0
@@ -134,7 +242,7 @@ fn cg_glob_allowed(name: string, rel: string, &globs: vector[string]) -> int:
         return 0
     return 1
 
-fn cg_collect_files(path: string, hidden: int, no_ignore: int, &globs: vector[string], &ig_pats: vector[string], &out_files: vector[string]):
+fn cg_collect_files(path: string, hidden: int, no_ignore: int, &globs: vector[string], &inc_types: vector[string], &exc_types: vector[string], &ig_pats: vector[string], &out_files: vector[string]):
     if fs_is_dir(path) == 1:
         local_ig := vector[string]()
         mut ki := 0
@@ -160,30 +268,66 @@ fn cg_collect_files(path: string, hidden: int, no_ignore: int, &globs: vector[st
                     skip = 1
                 if skip == 0:
                     if fs_is_dir(full) == 1:
-                        cg_collect_files(full, hidden, no_ignore, globs, local_ig, out_files)
+                        cg_collect_files(full, hidden, no_ignore, globs, inc_types, exc_types, local_ig, out_files)
                     else:
-                        if cg_glob_allowed(name, full, globs) == 1:
+                        if cg_file_allowed(name, full, globs, inc_types, exc_types) == 1:
                             list_push(out_files, full)
             i = i + 1
     else:
         name := cg_basename(path)
-        if cg_glob_allowed(name, path, globs) == 1:
+        if cg_file_allowed(name, path, globs, inc_types, exc_types) == 1:
             list_push(out_files, path)
 
-fn cg_find_match(buf: ptr, ls: int, le: int, pat: string, use_regex: int, icase: int, word_only: int, off: int, &ms: int, &me: int) -> int:
-    if use_regex == 1:
-        return cg_find_regex_ptr(buf, ls, le, pat, icase, word_only, off, ms, me)
-    return cg_find_literal_ptr(buf, ls, le, pat, icase, word_only, off, ms, me)
+fn cg_sort_strings(&arr: vector[string]):
+    n := list_size(arr)
+    mut i := 1
+    while i < n:
+        key := arr[(i)]
+        mut j := i - 1
+        while j >= 0 and arr[(j)] > key:
+            arr[(j + 1)] = arr[(j)]
+            j = j - 1
+        arr[(j + 1)] = key
+        i = i + 1
 
-fn cg_esc() -> string:
-    b := mem_alloc(2)
-    ptr_write_u8(b, 27)
-    s := str_from_parts(b, 1)
-    mem_free(b)
-    return s
+fn cg_find_any_pat(buf: ptr, ls: int, le: int, &pats: vector[string], &is_rx: vector[int], &icases: vector[int], &skips: vector[vector[int]], word_only: int, off: int, &ms: int, &me: int) -> int:
+    mut best_s := le + 1
+    mut best_e := le + 1
+    np := list_size(pats)
+    mut pi := 0
+    while pi < np:
+        mut ts := 0
+        mut te := 0
+        mut hit := 0
+        if is_rx[(pi)] == 1:
+            hit = cg_find_regex_ptr(buf, ls, le, pats[(pi)], icases[(pi)], word_only, off, ts, te)
+        else:
+            hit = cg_find_literal_bmh(buf, ls, le, pats[(pi)], skips[(pi)], icases[(pi)], word_only, off, ts, te)
+        if hit == 1 and (ts < best_s or (ts == best_s and te > best_e)):
+            best_s = ts
+            best_e = te
+        pi = pi + 1
+    if best_s <= le:
+        ms = best_s
+        me = best_e
+        return 1
+    return 0
 
-fn cg_format_colored_line(buf: ptr, ls: int, le: int, pat: string, use_regex: int, icase: int, word_only: int, use_color: int) -> string:
-    if use_color == 0:
+fn cg_expand_repl(repl: string, full_match: string) -> string:
+    mut out := ""
+    mut i := 0
+    n := len(repl)
+    while i < n:
+        if byte_at(repl, i) == 36 and i + 1 < n and byte_at(repl, i + 1) == 48:
+            out = out + full_match
+            i = i + 2
+        else:
+            out = out + substring(repl, i, 1)
+            i = i + 1
+    return out
+
+fn cg_format_line(buf: ptr, ls: int, le: int, &pats: vector[string], &is_rx: vector[int], &icases: vector[int], &skips: vector[vector[int]], word_only: int, use_color: int, has_repl: int, repl: string) -> string:
+    if use_color == 0 and has_repl == 0:
         return cg_ptr_slice_str(buf, ls, le)
     esc := cg_esc()
     mut out := ""
@@ -191,10 +335,15 @@ fn cg_format_colored_line(buf: ptr, ls: int, le: int, pat: string, use_regex: in
     while cur <= le:
         mut ms := 0
         mut me := 0
-        if cg_find_match(buf, ls, le, pat, use_regex, icase, word_only, cur, ms, me) == 1 and me > ms:
+        if cg_find_any_pat(buf, ls, le, pats, is_rx, icases, skips, word_only, cur, ms, me) == 1 and me > ms:
             if ms > cur:
                 out = out + cg_ptr_slice_str(buf, cur, ms)
-            out = out + esc + "[1;31m" + cg_ptr_slice_str(buf, ms, me) + esc + "[0m"
+            mtxt := cg_ptr_slice_str(buf, ms, me)
+            rep_txt := if has_repl == 1: cg_expand_repl(repl, mtxt) else: mtxt
+            if use_color == 1:
+                out = out + esc + "[1;31m" + rep_txt + esc + "[0m"
+            else:
+                out = out + rep_txt
             cur = me
         else:
             break
@@ -202,10 +351,11 @@ fn cg_format_colored_line(buf: ptr, ls: int, le: int, pat: string, use_regex: in
         out = out + cg_ptr_slice_str(buf, cur, le)
     return out
 
-fn cg_search_file(path: string, pat: string, use_regex: int, icase: int, word_only: int, invert: int, show_fname: int, show_lnum: int, count_only: int, files_only: int, only_matching: int, ctx_before: int, ctx_after: int, allow_bin: int, json_out: int, use_color: int, &total_bytes: int, &total_matches: int) -> int:
+fn cg_search_file(path: string, &pats: vector[string], &is_rx: vector[int], &icases: vector[int], &skips: vector[vector[int]], word_only: int, invert: int, show_fname: int, show_lnum: int, heading: int, count_only: int, files_only: int, only_matching: int, quiet: int, max_count: int, max_bytes: int, ctx_before: int, ctx_after: int, allow_bin: int, json_out: int, use_color: int, has_repl: int, repl: string, write_inplace: int, &total_bytes: int, &total_matches: int) -> int:
     mut n := 0
     mut ok := 0
-    buf := cg_read_file_ptr(path, n, ok)
+    mut too_big := 0
+    buf := cg_read_file_ptr(path, max_bytes, n, ok, too_big)
     if ok == 0 or buf == null:
         return 0
     total_bytes = total_bytes + n
@@ -213,7 +363,6 @@ fn cg_search_file(path: string, pat: string, use_regex: int, icase: int, word_on
         mem_free(buf)
         return 0
 
-    // Collect line offsets [ls, le)
     lstarts := vector[int]()
     lends := vector[int]()
     mut ls := 0
@@ -240,14 +389,20 @@ fn cg_search_file(path: string, pat: string, use_regex: int, icase: int, word_on
         e := lends[(li)]
         mut ms := 0
         mut me := 0
-        mut hit := cg_find_match(buf, s, e, pat, use_regex, icase, word_only, s, ms, me)
-        if invert == 1:
-            hit = if hit == 1: 0 else: 1
-            ms = s
+        mut hit := 0
+        if max_count <= 0 or file_matches < max_count:
+            hit = cg_find_any_pat(buf, s, e, pats, is_rx, icases, skips, word_only, s, ms, me)
+            if invert == 1:
+                hit = if hit == 1: 0 else: 1
+                ms = s
         list_push(is_match, hit)
         list_push(first_col, (ms - s) + 1)
         if hit == 1:
             file_matches = file_matches + 1
+            if quiet == 1:
+                total_matches = total_matches + 1
+                mem_free(buf)
+                return 1
         li = li + 1
 
     if file_matches == 0:
@@ -255,6 +410,19 @@ fn cg_search_file(path: string, pat: string, use_regex: int, icase: int, word_on
         return 0
 
     total_matches = total_matches + file_matches
+    if write_inplace == 1 and has_repl == 1 and path != "-":
+        mut new_content := ""
+        li = 0
+        while li < nlines:
+            s := lstarts[(li)]
+            e := lends[(li)]
+            if is_match[(li)] == 1 and invert == 0:
+                new_content = new_content + cg_format_line(buf, s, e, pats, is_rx, icases, skips, word_only, 0, 1, repl) + "\n"
+            else:
+                new_content = new_content + cg_ptr_slice_str(buf, s, e) + "\n"
+            li = li + 1
+        cg_write_str_file(path, new_content)
+
     if files_only == 1:
         put path
         mem_free(buf)
@@ -267,7 +435,6 @@ fn cg_search_file(path: string, pat: string, use_regex: int, icase: int, word_on
         mem_free(buf)
         return file_matches
 
-    // Mark lines to print (matches + context)
     to_print := vector[int]()
     li = 0
     while li < nlines:
@@ -288,6 +455,9 @@ fn cg_search_file(path: string, pat: string, use_regex: int, icase: int, word_on
                 k = k + 1
         li = li + 1
 
+    if heading == 1 and show_fname == 1 and json_out == 0:
+        put path
+
     li = 0
     mut last_printed := -2
     while li < nlines:
@@ -305,9 +475,9 @@ fn cg_search_file(path: string, pat: string, use_regex: int, icase: int, word_on
                 while cur <= e:
                     mut ms := 0
                     mut me := 0
-                    if cg_find_match(buf, s, e, pat, use_regex, icase, word_only, cur, ms, me) == 1 and me > ms:
+                    if cg_find_any_pat(buf, s, e, pats, is_rx, icases, skips, word_only, cur, ms, me) == 1 and me > ms:
                         mut pref := ""
-                        if show_fname == 1:
+                        if show_fname == 1 and heading == 0:
                             pref = path + ":"
                         if show_lnum == 1:
                             pref = pref + str(li + 1) + ":"
@@ -318,11 +488,11 @@ fn cg_search_file(path: string, pat: string, use_regex: int, icase: int, word_on
             else:
                 sep := if is_match[(li)] == 1: ":" else: "-"
                 mut pref := ""
-                if show_fname == 1:
+                if show_fname == 1 and heading == 0:
                     pref = path + sep
                 if show_lnum == 1:
                     pref = pref + str(li + 1) + sep
-                txt := if is_match[(li)] == 1 and invert == 0: cg_format_colored_line(buf, s, e, pat, use_regex, icase, word_only, use_color) else: cg_ptr_slice_str(buf, s, e)
+                txt := if is_match[(li)] == 1 and invert == 0: cg_format_line(buf, s, e, pats, is_rx, icases, skips, word_only, use_color, has_repl, repl) else: cg_ptr_slice_str(buf, s, e)
                 put pref + txt
         li = li + 1
 
@@ -334,17 +504,25 @@ fn main() -> int:
         print_usage()
         return 0
     if sys_arg_has("-V") == 1 or sys_arg_has("--version") == 1:
-        put "cluster-grep 1.0.0 (pure Cluster)"
+        put "cluster-grep 1.1.0 (pure Cluster)"
+        return 0
+    if sys_arg_has("--type-list") == 1:
+        cg_print_types()
         return 0
 
-    mut icase := 0
+    mut case_mode := 0
     mut fixed_str := 0
     mut word_only := 0
     mut invert := 0
     mut show_lnum := -1
+    mut fname_mode := -1
+    mut heading := 0
     mut count_only := 0
     mut files_only := 0
     mut only_matching := 0
+    mut quiet := 0
+    mut max_count := 0
+    mut max_bytes := 0
     mut ctx_before := 0
     mut ctx_after := 0
     mut allow_bin := 0
@@ -353,8 +531,16 @@ fn main() -> int:
     mut list_files := 0
     mut json_out := 0
     mut show_stats := 0
+    mut sort_path := 0
+    mut has_repl := 0
+    mut repl := ""
+    mut write_inplace := 0
     mut color_mode := "auto"
+
+    raw_pats := vector[string]()
     globs := vector[string]()
+    inc_types := vector[string]()
+    exc_types := vector[string]()
     pos := vector[string]()
 
     argc := sys_argc()
@@ -362,7 +548,11 @@ fn main() -> int:
     while i < argc:
         a := sys_arg(i)
         if a == "-i" or a == "--ignore-case":
-            icase = 1
+            case_mode = 1
+        elif a == "-s" or a == "--case-sensitive":
+            case_mode = 0
+        elif a == "-S" or a == "--smart-case":
+            case_mode = 2
         elif a == "-F" or a == "--fixed-strings":
             fixed_str = 1
         elif a == "-w" or a == "--word-regexp":
@@ -371,24 +561,108 @@ fn main() -> int:
             invert = 1
         elif a == "-n" or a == "--line-number":
             show_lnum = 1
+        elif a == "-H" or a == "--with-filename":
+            fname_mode = 1
+        elif a == "--no-filename":
+            fname_mode = 0
+        elif a == "--heading":
+            heading = 1
+        elif a == "--no-heading":
+            heading = 0
         elif a == "-c" or a == "--count":
             count_only = 1
         elif a == "-l" or a == "--files-with-matches":
             files_only = 1
         elif a == "-o" or a == "--only-matching":
             only_matching = 1
+        elif a == "-q" or a == "--quiet":
+            quiet = 1
         elif a == "-a" or a == "--text":
             allow_bin = 1
         elif a == "--hidden":
             hidden = 1
         elif a == "--no-ignore":
             no_ignore = 1
+        elif a == "-u":
+            no_ignore = 1
+        elif a == "-uu":
+            no_ignore = 1
+            hidden = 1
+        elif a == "-uuu":
+            no_ignore = 1
+            hidden = 1
+            allow_bin = 1
+        elif a == "--sort":
+            if i + 1 >= argc:
+                put "Error: missing value for --sort"
+                return 2
+            i = i + 1
+            if sys_arg(i) == "path":
+                sort_path = 1
         elif a == "--files":
             list_files = 1
         elif a == "--json":
             json_out = 1
         elif a == "--stats":
             show_stats = 1
+        elif a == "--write":
+            write_inplace = 1
+        elif a == "-e" or a == "--regexp":
+            if i + 1 >= argc:
+                put "Error: missing pattern for " + a
+                return 2
+            i = i + 1
+            list_push(raw_pats, sys_arg(i))
+        elif a == "-f" or a == "--file":
+            if i + 1 >= argc:
+                put "Error: missing pattern file for " + a
+                return 2
+            i = i + 1
+            pf := sys_arg(i)
+            if file_exists(pf) == 0:
+                put "Error: pattern file not found: " + pf
+                return 2
+            praw := file_read(pf)
+            mut pls := 0
+            mut pi2 := 0
+            while pi2 <= len(praw):
+                if pi2 == len(praw) or byte_at(praw, pi2) == 10:
+                    pln := str_trim(substring(praw, pls, pi2 - pls))
+                    pls = pi2 + 1
+                    if pln != "":
+                        list_push(raw_pats, pln)
+                pi2 = pi2 + 1
+        elif a == "-r" or a == "--replace":
+            if i + 1 >= argc:
+                put "Error: missing value for " + a
+                return 2
+            i = i + 1
+            has_repl = 1
+            repl = sys_arg(i)
+        elif a == "-m" or a == "--max-count":
+            if i + 1 >= argc:
+                put "Error: missing value for " + a
+                return 2
+            i = i + 1
+            max_count = int(sys_arg(i))
+        elif a == "--max-filesize":
+            if i + 1 >= argc:
+                put "Error: missing value for --max-filesize"
+                return 2
+            i = i + 1
+            max_bytes = cg_parse_size(sys_arg(i))
+        elif a == "-t" or a == "--type":
+            if i + 1 >= argc:
+                put "Error: missing value for " + a
+                return 2
+            i = i + 1
+            list_push(inc_types, sys_arg(i))
+        elif a == "-T" or a == "--type-not":
+            if i + 1 >= argc:
+                put "Error: missing value for " + a
+                return 2
+            i = i + 1
+            list_push(exc_types, sys_arg(i))
         elif a == "-A":
             if i + 1 >= argc:
                 put "Error: missing value for -A"
@@ -438,20 +712,37 @@ fn main() -> int:
         ig := vector[string]()
         mut ti := 0
         while ti < list_size(targets):
-            cg_collect_files(targets[(ti)], hidden, no_ignore, globs, ig, files)
+            cg_collect_files(targets[(ti)], hidden, no_ignore, globs, inc_types, exc_types, ig, files)
             ti = ti + 1
+        if sort_path == 1:
+            cg_sort_strings(files)
         mut fi := 0
         while fi < list_size(files):
             put files[(fi)]
             fi = fi + 1
         return 0
 
-    if list_size(pos) == 0:
-        print_usage()
-        return 2
+    mut path_start := 0
+    if list_size(raw_pats) == 0:
+        if list_size(pos) == 0:
+            print_usage()
+            return 2
+        list_push(raw_pats, pos[(0)])
+        path_start = 1
 
-    pat := pos[(0)]
-    use_regex := if fixed_str == 1: 0 else: cg_has_regex_meta(pat)
+    // Precompute per-pattern regex flag, case-sensitivity, and BMH skip table
+    is_rx := vector[int]()
+    icases := vector[int]()
+    skips := vector[vector[int]]()
+    mut pi := 0
+    while pi < list_size(raw_pats):
+        p := raw_pats[(pi)]
+        rx := if fixed_str == 1: 0 else: cg_has_regex_meta(p)
+        ic := if case_mode == 1: 1 else: (if case_mode == 2 and cg_has_upper(p) == 0: 1 else: 0)
+        list_push(is_rx, rx)
+        list_push(icases, ic)
+        list_push(skips, cg_build_bmh_skip(p, ic))
+        pi = pi + 1
 
     mut use_color := 0
     if color_mode == "always":
@@ -464,27 +755,32 @@ fn main() -> int:
 
     files := vector[string]()
     mut from_stdin := 0
-    if list_size(pos) == 1:
+    if path_start >= list_size(pos):
         if isatty(0) == 0:
             from_stdin = 1
             list_push(files, "-")
         else:
             ig := vector[string]()
-            cg_collect_files(".", hidden, no_ignore, globs, ig, files)
+            cg_collect_files(".", hidden, no_ignore, globs, inc_types, exc_types, ig, files)
     else:
         ig := vector[string]()
-        mut pi := 1
-        while pi < list_size(pos):
-            p := pos[(pi)]
+        mut k := path_start
+        while k < list_size(pos):
+            p := pos[(k)]
             if p == "-":
                 from_stdin = 1
                 list_push(files, "-")
             else:
-                cg_collect_files(p, hidden, no_ignore, globs, ig, files)
-            pi = pi + 1
+                cg_collect_files(p, hidden, no_ignore, globs, inc_types, exc_types, ig, files)
+            k = k + 1
+
+    if sort_path == 1:
+        cg_sort_strings(files)
 
     mut show_fname := 1
-    if list_size(files) <= 1 and (from_stdin == 1 or (list_size(pos) >= 2 and fs_is_dir(pos[(1)]) == 0)):
+    if fname_mode >= 0:
+        show_fname = fname_mode
+    elif list_size(files) <= 1 and (from_stdin == 1 or (path_start < list_size(pos) and fs_is_dir(pos[(path_start)]) == 0)):
         show_fname = 0
     if show_lnum < 0:
         show_lnum = if from_stdin == 1 and list_size(files) == 1: 0 else: 1
@@ -495,12 +791,14 @@ fn main() -> int:
     mut files_matched := 0
     mut fi := 0
     while fi < list_size(files):
-        m := cg_search_file(files[(fi)], pat, use_regex, icase, word_only, invert, show_fname, show_lnum, count_only, files_only, only_matching, ctx_before, ctx_after, allow_bin, json_out, use_color, total_bytes, total_matches)
+        m := cg_search_file(files[(fi)], raw_pats, is_rx, icases, skips, word_only, invert, show_fname, show_lnum, heading, count_only, files_only, only_matching, quiet, max_count, max_bytes, ctx_before, ctx_after, allow_bin, json_out, use_color, has_repl, repl, write_inplace, total_bytes, total_matches)
         if m > 0:
             files_matched = files_matched + 1
+            if quiet == 1:
+                return 0
         fi = fi + 1
 
-    if show_stats == 1:
+    if show_stats == 1 and quiet == 0:
         t1 := clock()
         ms := (t1 - t0) / 1000
         put "---"

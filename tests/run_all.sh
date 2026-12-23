@@ -79,4 +79,38 @@ echo "5) Test --json, --stats, --files, stdin pipe"
 "$BIN" --files "$TMP" | grep -q "src/app.cl"
 printf "alpha\nbeta\ngamma\n" | "$BIN" "beta" | grep -q "^beta$"
 
+echo "6) Test -e/-f multi-pattern, {m,n} + lazy regex, -S smart-case, -t/-T types, -m, --max-filesize, --heading, -q, -r/--write"
+"$BIN" -e "Hello Cluster" -e "helper_fn" "$TMP/src/app.cl" | grep -q "helper_fn"
+printf "Hello Cluster\nhelper_fn\n" > "$TMP/pats.txt"
+test "$("$BIN" -c -f "$TMP/pats.txt" "$TMP/src/app.cl")" = "2"
+
+printf "date: 2026-12-23 id=<a><b>\n" > "$TMP/src/dates.txt"
+"$BIN" -o "\d{4}-\d{2}-\d{2}" "$TMP/src/dates.txt" | grep -q "2026-12-23"
+"$BIN" -o "<.+?>" "$TMP/src/dates.txt" | grep -q ":<a>$"
+
+"$BIN" -S "hello cluster" "$TMP/src/app.cl" | grep -q "Hello Cluster"
+if "$BIN" -S "HELLO CLUSTER" "$TMP/src/app.cl" >/dev/null 2>&1; then
+    echo "FAIL: -S with uppercase should be case-sensitive"
+    exit 1
+fi
+
+"$BIN" -t cl "helper_fn" "$TMP/src" | grep -q "src/app.cl"
+if "$BIN" -T cl "helper_fn" "$TMP/src" >/dev/null 2>&1; then
+    echo "FAIL: -T cl should exclude .cl files"
+    exit 1
+fi
+"$BIN" --type-list | grep -q "^cl:"
+
+test "$("$BIN" -m 1 -c "fn " "$TMP/src/app.cl")" = "1"
+"$BIN" -q "helper_fn" "$TMP/src/app.cl"
+"$BIN" --heading "helper_fn" "$TMP" | grep -q "src/app.cl$"
+if "$BIN" --max-filesize 5 "helper_fn" "$TMP/src/app.cl" >/dev/null 2>&1; then
+    echo "FAIL: --max-filesize 5 should skip larger file"
+    exit 1
+fi
+
+"$BIN" -r '[$0]' "2026-12-23" "$TMP/src/dates.txt" | grep -q '\[2026-12-23\]'
+"$BIN" -r "2027-01-01" --write "2026-12-23" "$TMP/src/dates.txt" >/dev/null
+grep -q "2027-01-01" "$TMP/src/dates.txt"
+
 echo "ALL CLUSTER-GREP TESTS PASSED!"

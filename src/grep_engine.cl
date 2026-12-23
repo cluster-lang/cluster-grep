@@ -1,11 +1,11 @@
-// Pure-Cluster Fast Search Engine for cluster-grep (ptr-based literal BMH + Regex NFA).
+// Pure-Cluster Fast Search Engine for cluster-grep (BMH Literal + Advanced Regex NFA).
 
 import std.strings
-import std.strbuf
 
 extern fn fopen(path: ptr, mode: ptr) -> ptr
 extern fn fdopen(fd: i32, mode: ptr) -> ptr
 extern fn fread(buf: ptr, sz: int, cnt: int, fp: ptr) -> int
+extern fn fwrite(buf: ptr, sz: int, cnt: int, fp: ptr) -> int
 extern fn fclose(fp: ptr) -> int
 extern fn isatty(fd: i32) -> i32
 extern fn clock() -> int
@@ -14,6 +14,16 @@ fn cg_lower_byte(b: int) -> int:
     if b >= 65 and b <= 90:
         return b + 32
     return b
+
+fn cg_has_upper(s: string) -> int:
+    mut i := 0
+    n := len(s)
+    while i < n:
+        c := byte_at(s, i)
+        if c >= 65 and c <= 90:
+            return 1
+        i = i + 1
+    return 0
 
 fn cg_is_word_char(b: int) -> int:
     if b >= 48 and b <= 57:
@@ -36,12 +46,13 @@ fn cg_has_regex_meta(pat: string) -> int:
     n := len(pat)
     while i < n:
         c := byte_at(pat, i)
-        if c == 46 or c == 42 or c == 43 or c == 63 or c == 94 or c == 36 or c == 91 or c == 93 or c == 40 or c == 41 or c == 124 or c == 92:
+        if c == 46 or c == 42 or c == 43 or c == 63 or c == 94 or c == 36 or c == 91 or c == 93 or c == 40 or c == 41 or c == 123 or c == 125 or c == 124 or c == 92:
             return 1
         i = i + 1
     return 0
 
-fn cg_read_file_ptr(path: string, &out_len: int, &ok: int) -> ptr:
+fn cg_read_file_ptr(path: string, max_bytes: int, &out_len: int, &ok: int, &too_big: int) -> ptr:
+    too_big = 0
     mut fp := null
     if path == "-":
         fp = fdopen(0, str_cstr("rb"))
@@ -66,11 +77,29 @@ fn cg_read_file_ptr(path: string, &out_len: int, &ok: int) -> ptr:
         if got <= 0:
             break
         total = total + got
+        if max_bytes > 0 and total > max_bytes:
+            too_big = 1
+            break
     if path != "-":
         fclose(fp)
+    if too_big == 1:
+        mem_free(buf)
+        ok = 0
+        out_len = 0
+        return null
     out_len = total
     ok = 1
     return buf
+
+fn cg_write_str_file(path: string, content: string) -> int:
+    fp := fopen(str_cstr(path), str_cstr("wb"))
+    if fp == null:
+        return 0
+    n := len(content)
+    if n > 0:
+        fwrite(str_cstr(content), 1, n, fp)
+    fclose(fp)
+    return 1
 
 fn cg_is_binary_ptr(buf: ptr, n: int) -> int:
     limit := if n < 8192: n else: 8192
@@ -109,8 +138,30 @@ fn cg_glob_match(pat: string, text: string) -> int:
         return 1
     return 0
 
-// --- Literal search on ptr line [ls, le) ---
-fn cg_find_literal_ptr(buf: ptr, ls: int, le: int, pat: string, icase: int, word_only: int, start_off: int, &m_start: int, &m_end: int) -> int:
+// --- Boyer-Moore-Horspool Literal Search on ptr line [ls, le) ---
+fn cg_build_bmh_skip(pat: string, icase: int) -> vector[int]:
+    plen := len(pat)
+    skip := vector[int]()
+    defv := if plen > 0: plen else: 1
+    mut k := 0
+    while k < 256:
+        list_push(skip, defv)
+        k = k + 1
+    if plen > 1:
+        mut i := 0
+        while i < plen - 1:
+            b := byte_at(pat, i)
+            if icase == 1:
+                lb := cg_lower_byte(b)
+                skip[(lb)] = plen - 1 - i
+                if lb >= 97 and lb <= 122:
+                    skip[(lb - 32)] = plen - 1 - i
+            else:
+                skip[(b)] = plen - 1 - i
+            i = i + 1
+    return skip
+
+fn cg_find_literal_bmh(buf: ptr, ls: int, le: int, pat: string, &skip: vector[int], icase: int, word_only: int, start_off: int, &m_start: int, &m_end: int) -> int:
     plen := len(pat)
     if plen == 0:
         if start_off <= le:
@@ -120,17 +171,18 @@ fn cg_find_literal_ptr(buf: ptr, ls: int, le: int, pat: string, icase: int, word
         return 0
     if le - start_off < plen:
         return 0
-    p0 := if icase == 1: cg_lower_byte(byte_at(pat, 0)) else: byte_at(pat, 0)
     pstr := str_cstr(pat)
     mut i := start_off
     limit := le - plen
+    last_idx := plen - 1
+    p_last := if icase == 1: cg_lower_byte(ptr_read_u8(ptr_add(pstr, last_idx)) & 255) else: (ptr_read_u8(ptr_add(pstr, last_idx)) & 255)
     while i <= limit:
-        b := ptr_read_u8(ptr_add(buf, i)) & 255
-        cb := if icase == 1: cg_lower_byte(b) else: b
-        if cb == p0:
-            mut j := 1
+        tb_last := ptr_read_u8(ptr_add(buf, i + last_idx)) & 255
+        cb_last := if icase == 1: cg_lower_byte(tb_last) else: tb_last
+        if cb_last == p_last:
+            mut j := 0
             mut ok := 1
-            while j < plen:
+            while j < last_idx:
                 tb := ptr_read_u8(ptr_add(buf, i + j)) & 255
                 pb := ptr_read_u8(ptr_add(pstr, j)) & 255
                 if icase == 1:
@@ -153,10 +205,11 @@ fn cg_find_literal_ptr(buf: ptr, ls: int, le: int, pat: string, icase: int, word
                     m_start = i
                     m_end = i + plen
                     return 1
-        i = i + 1
+        step := skip[(tb_last)]
+        i = i + (if step > 0: step else: 1)
     return 0
 
-// --- Regex Engine (supports ^ $ . * + ? [...] [^...] \d \w \s \b (a|b)) ---
+// --- Advanced Regex Engine (^ $ . * + ? *? +? ?? {m,n} [...] [^...] \d \w \s \b (a|b)) ---
 fn _rx_class_match(pat: string, ci: int, ch: int, icase: int, &next_ci: int) -> int:
     n := len(pat)
     mut i := ci + 1
@@ -266,6 +319,61 @@ fn _rx_atom_end(pat: string, pi: int) -> int:
         return i
     return pi + 1
 
+fn _rx_parse_quant(pat: string, qpos: int, &qmin: int, &qmax: int, &lazy: int, &rest_pi: int) -> int:
+    plen := len(pat)
+    if qpos >= plen:
+        return 0
+    q := byte_at(pat, qpos)
+    if q == 42 or q == 43 or q == 63:
+        qmin = if q == 43: 1 else: 0
+        qmax = if q == 63: 1 else: 1000000
+        mut next := qpos + 1
+        lazy = 0
+        if next < plen and byte_at(pat, next) == 63:
+            lazy = 1
+            next = next + 1
+        rest_pi = next
+        return 1
+    if q == 123:
+        mut i := qpos + 1
+        mut m1 := 0
+        mut has_m1 := 0
+        while i < plen and byte_at(pat, i) >= 48 and byte_at(pat, i) <= 57:
+            m1 = m1 * 10 + (byte_at(pat, i) - 48)
+            has_m1 = 1
+            i = i + 1
+        if has_m1 == 0 or i >= plen:
+            return 0
+        if byte_at(pat, i) == 125:
+            qmin = m1
+            qmax = m1
+            mut next := i + 1
+            lazy = 0
+            if next < plen and byte_at(pat, next) == 63:
+                lazy = 1
+                next = next + 1
+            rest_pi = next
+            return 1
+        if byte_at(pat, i) == 44:
+            i = i + 1
+            mut m2 := 0
+            mut has_m2 := 0
+            while i < plen and byte_at(pat, i) >= 48 and byte_at(pat, i) <= 57:
+                m2 = m2 * 10 + (byte_at(pat, i) - 48)
+                has_m2 = 1
+                i = i + 1
+            if i < plen and byte_at(pat, i) == 125:
+                qmin = m1
+                qmax = if has_m2 == 1: m2 else: 1000000
+                mut next := i + 1
+                lazy = 0
+                if next < plen and byte_at(pat, next) == 63:
+                    lazy = 1
+                    next = next + 1
+                rest_pi = next
+                return 1
+    return 0
+
 fn _rx_split_alts(pat: string) -> vector[string]:
     alts := vector[string]()
     mut depth := 0
@@ -306,64 +414,68 @@ fn _rx_match_here(buf: ptr, ls: int, le: int, pos: int, pat: string, pi: int, ic
             return _rx_match_here(buf, ls, le, pos, pat, pi + 2, icase, end_pos)
         return 0
 
-    // Handle parenthesized group (a|b) with optional quantifier
     if c == 40:
         gend := _rx_atom_end(pat, pi)
         inner := if gend - pi >= 2: substring(pat, pi + 1, gend - pi - 2) else: ""
-        quant := if gend < plen: byte_at(pat, gend) else: 0
-        rest_pi := if quant == 42 or quant == 43 or quant == 63: gend + 1 else: gend
+        mut qmin := 1
+        mut qmax := 1
+        mut lazy := 0
+        mut rest_pi := gend
+        has_q := _rx_parse_quant(pat, gend, qmin, qmax, lazy, rest_pi)
         alts := _rx_split_alts(inner)
-        if quant == 42 or quant == 43:
+        if has_q == 1:
+            if qmin == 0 and lazy == 1:
+                if _rx_match_here(buf, ls, le, pos, pat, rest_pi, icase, end_pos) == 1:
+                    return 1
             mut ai := 0
             while ai < list_size(alts):
                 mut mid := pos
                 if _rx_match_here(buf, ls, le, pos, alts[(ai)], 0, icase, mid) == 1 and mid > pos:
-                    if _rx_match_here(buf, ls, le, mid, pat, pi, icase, end_pos) == 1:
+                    if qmax > 1:
+                        if _rx_match_here(buf, ls, le, mid, pat, pi, icase, end_pos) == 1:
+                            return 1
+                    if _rx_match_here(buf, ls, le, mid, pat, rest_pi, icase, end_pos) == 1:
                         return 1
                 ai = ai + 1
-            if quant == 42:
+            if qmin == 0 and lazy == 0:
                 return _rx_match_here(buf, ls, le, pos, pat, rest_pi, icase, end_pos)
             return 0
-        elif quant == 63:
-            mut ai := 0
-            while ai < list_size(alts):
-                mut mid := pos
-                if _rx_match_here(buf, ls, le, pos, alts[(ai)], 0, icase, mid) == 1:
-                    if _rx_match_here(buf, ls, le, mid, pat, rest_pi, icase, end_pos) == 1:
-                        return 1
-                ai = ai + 1
-            return _rx_match_here(buf, ls, le, pos, pat, rest_pi, icase, end_pos)
-        else:
-            mut ai := 0
-            while ai < list_size(alts):
-                mut mid := pos
-                if _rx_match_here(buf, ls, le, pos, alts[(ai)], 0, icase, mid) == 1:
-                    if _rx_match_here(buf, ls, le, mid, pat, rest_pi, icase, end_pos) == 1:
-                        return 1
-                ai = ai + 1
-            return 0
+        mut ai := 0
+        while ai < list_size(alts):
+            mut mid := pos
+            if _rx_match_here(buf, ls, le, pos, alts[(ai)], 0, icase, mid) == 1:
+                if _rx_match_here(buf, ls, le, mid, pat, rest_pi, icase, end_pos) == 1:
+                    return 1
+            ai = ai + 1
+        return 0
 
     aend := _rx_atom_end(pat, pi)
-    quant := if aend < plen: byte_at(pat, aend) else: 0
-    if quant == 42 or quant == 43 or quant == 63:
-        rest_pi := aend + 1
-        if quant == 63:
-            if pos < le:
-                mut dummy := 0
-                if _rx_atom_match(pat, pi, ptr_read_u8(ptr_add(buf, pos)) & 255, icase, dummy) == 1:
-                    if _rx_match_here(buf, ls, le, pos + 1, pat, rest_pi, icase, end_pos) == 1:
-                        return 1
-            return _rx_match_here(buf, ls, le, pos, pat, rest_pi, icase, end_pos)
-        // Greedy * or +
+    mut qmin := 1
+    mut qmax := 1
+    mut lazy := 0
+    mut rest_pi := aend
+    if _rx_parse_quant(pat, aend, qmin, qmax, lazy, rest_pi) == 1:
         mut cur := pos
+        mut cnt := 0
         mut dummy := 0
-        while cur < le and _rx_atom_match(pat, pi, ptr_read_u8(ptr_add(buf, cur)) & 255, icase, dummy) == 1:
+        while cur < le and cnt < qmax and _rx_atom_match(pat, pi, ptr_read_u8(ptr_add(buf, cur)) & 255, icase, dummy) == 1:
             cur = cur + 1
-        min_pos := if quant == 43: pos + 1 else: pos
-        while cur >= min_pos:
-            if _rx_match_here(buf, ls, le, cur, pat, rest_pi, icase, end_pos) == 1:
+            cnt = cnt + 1
+        if cnt < qmin:
+            return 0
+        if lazy == 1:
+            mut k := pos + qmin
+            while k <= cur:
+                if _rx_match_here(buf, ls, le, k, pat, rest_pi, icase, end_pos) == 1:
+                    return 1
+                k = k + 1
+            return 0
+        mut k := cur
+        min_k := pos + qmin
+        while k >= min_k:
+            if _rx_match_here(buf, ls, le, k, pat, rest_pi, icase, end_pos) == 1:
                 return 1
-            cur = cur - 1
+            k = k - 1
         return 0
 
     if pos < le:
@@ -397,7 +509,7 @@ fn cg_find_regex_ptr(buf: ptr, ls: int, le: int, pat: string, icase: int, word_o
             return 0
         mut ep := ls
         if _rx_match_here(buf, ls, le, ls, pat, 1, icase, ep) == 1:
-            if word_only == 0 or ((ls == ls or cg_is_word_char(ptr_read_u8(ptr_add(buf, ls - 1)) & 255) == 0) and (ep == le or cg_is_word_char(ptr_read_u8(ptr_add(buf, ep)) & 255) == 0)):
+            if word_only == 0 or ((ep == le or cg_is_word_char(ptr_read_u8(ptr_add(buf, ep)) & 255) == 0)):
                 m_start = ls
                 m_end = ep
                 return 1
