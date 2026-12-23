@@ -1,4 +1,4 @@
-// Pure-Cluster Fast Search Engine for cluster-grep (BMH Literal + Advanced Regex NFA).
+// Pure-Cluster Fast Search Engine for cluster-grep (BMH Literal + Bounded Regex NFA w/ Captures + Streaming).
 
 import std.strings
 
@@ -209,7 +209,7 @@ fn cg_find_literal_bmh(buf: ptr, ls: int, le: int, pat: string, &skip: vector[in
         i = i + (if step > 0: step else: 1)
     return 0
 
-// --- Advanced Regex Engine (^ $ . * + ? *? +? ?? {m,n} [...] [^...] \d \w \s \b (a|b)) ---
+// --- Bounded Regex Engine with Capture Groups $1..$9 & ReDoS Step Guard ---
 fn _rx_class_match(pat: string, ci: int, ch: int, icase: int, &next_ci: int) -> int:
     n := len(pat)
     mut i := ci + 1
@@ -255,10 +255,12 @@ fn _rx_class_match(pat: string, ci: int, ch: int, icase: int, &next_ci: int) -> 
     next_ci = n
     return 0
 
-fn _rx_atom_match(pat: string, pi: int, ch: int, icase: int, &next_pi: int) -> int:
+fn _rx_atom_match(pat: string, pi: int, ch: int, icase: int, multiline: int, &next_pi: int) -> int:
     c := byte_at(pat, pi)
     if c == 46:
         next_pi = pi + 1
+        if multiline == 1 and ch == 10:
+            return 0
         return 1
     if c == 91:
         return _rx_class_match(pat, pi, ch, icase, next_pi)
@@ -277,6 +279,12 @@ fn _rx_atom_match(pat: string, pi: int, ch: int, icase: int, &next_pi: int) -> i
             return cg_is_space(ch)
         if ec == 83:
             return if cg_is_space(ch) == 1: 0 else: 1
+        if ec == 110:
+            return if ch == 10: 1 else: 0
+        if ec == 114:
+            return if ch == 13: 1 else: 0
+        if ec == 116:
+            return if ch == 9: 1 else: 0
         if icase == 1:
             return if cg_lower_byte(ch) == cg_lower_byte(ec): 1 else: 0
         return if ch == ec: 1 else: 0
@@ -396,14 +404,17 @@ fn _rx_split_alts(pat: string) -> vector[string]:
     list_push(alts, substring(pat, start, n - start))
     return alts
 
-fn _rx_match_here(buf: ptr, ls: int, le: int, pos: int, pat: string, pi: int, icase: int, &end_pos: int) -> int:
+fn _rx_match_here(buf: ptr, ls: int, le: int, pos: int, pat: string, pi: int, icase: int, multiline: int, &cap_s: vector[int], &cap_e: vector[int], cap_idx: int, &steps: int, &end_pos: int) -> int:
+    steps = steps + 1
+    if steps > 200000:
+        return 0
     plen := len(pat)
     if pi >= plen:
         end_pos = pos
         return 1
     c := byte_at(pat, pi)
     if c == 36 and pi + 1 == plen:
-        if pos == le:
+        if pos == le or (multiline == 1 and pos < le and (ptr_read_u8(ptr_add(buf, pos)) & 255) == 10):
             end_pos = pos
             return 1
         return 0
@@ -411,7 +422,7 @@ fn _rx_match_here(buf: ptr, ls: int, le: int, pos: int, pat: string, pi: int, ic
         prev_w := if pos > ls: cg_is_word_char(ptr_read_u8(ptr_add(buf, pos - 1)) & 255) else: 0
         curr_w := if pos < le: cg_is_word_char(ptr_read_u8(ptr_add(buf, pos)) & 255) else: 0
         if prev_w != curr_w:
-            return _rx_match_here(buf, ls, le, pos, pat, pi + 2, icase, end_pos)
+            return _rx_match_here(buf, ls, le, pos, pat, pi + 2, icase, multiline, cap_s, cap_e, cap_idx, steps, end_pos)
         return 0
 
     if c == 40:
@@ -423,28 +434,36 @@ fn _rx_match_here(buf: ptr, ls: int, le: int, pos: int, pat: string, pi: int, ic
         mut rest_pi := gend
         has_q := _rx_parse_quant(pat, gend, qmin, qmax, lazy, rest_pi)
         alts := _rx_split_alts(inner)
+        my_cap := cap_idx
+        next_cap := if cap_idx < 9: cap_idx + 1 else: 9
         if has_q == 1:
             if qmin == 0 and lazy == 1:
-                if _rx_match_here(buf, ls, le, pos, pat, rest_pi, icase, end_pos) == 1:
+                if _rx_match_here(buf, ls, le, pos, pat, rest_pi, icase, multiline, cap_s, cap_e, next_cap, steps, end_pos) == 1:
                     return 1
             mut ai := 0
             while ai < list_size(alts):
                 mut mid := pos
-                if _rx_match_here(buf, ls, le, pos, alts[(ai)], 0, icase, mid) == 1 and mid > pos:
+                if _rx_match_here(buf, ls, le, pos, alts[(ai)], 0, icase, multiline, cap_s, cap_e, next_cap, steps, mid) == 1 and mid > pos:
+                    if my_cap <= 9:
+                        cap_s[(my_cap)] = pos
+                        cap_e[(my_cap)] = mid
                     if qmax > 1:
-                        if _rx_match_here(buf, ls, le, mid, pat, pi, icase, end_pos) == 1:
+                        if _rx_match_here(buf, ls, le, mid, pat, pi, icase, multiline, cap_s, cap_e, cap_idx, steps, end_pos) == 1:
                             return 1
-                    if _rx_match_here(buf, ls, le, mid, pat, rest_pi, icase, end_pos) == 1:
+                    if _rx_match_here(buf, ls, le, mid, pat, rest_pi, icase, multiline, cap_s, cap_e, next_cap, steps, end_pos) == 1:
                         return 1
                 ai = ai + 1
             if qmin == 0 and lazy == 0:
-                return _rx_match_here(buf, ls, le, pos, pat, rest_pi, icase, end_pos)
+                return _rx_match_here(buf, ls, le, pos, pat, rest_pi, icase, multiline, cap_s, cap_e, next_cap, steps, end_pos)
             return 0
         mut ai := 0
         while ai < list_size(alts):
             mut mid := pos
-            if _rx_match_here(buf, ls, le, pos, alts[(ai)], 0, icase, mid) == 1:
-                if _rx_match_here(buf, ls, le, mid, pat, rest_pi, icase, end_pos) == 1:
+            if _rx_match_here(buf, ls, le, pos, alts[(ai)], 0, icase, multiline, cap_s, cap_e, next_cap, steps, mid) == 1:
+                if my_cap <= 9:
+                    cap_s[(my_cap)] = pos
+                    cap_e[(my_cap)] = mid
+                if _rx_match_here(buf, ls, le, mid, pat, rest_pi, icase, multiline, cap_s, cap_e, next_cap, steps, end_pos) == 1:
                     return 1
             ai = ai + 1
         return 0
@@ -458,7 +477,7 @@ fn _rx_match_here(buf: ptr, ls: int, le: int, pos: int, pat: string, pi: int, ic
         mut cur := pos
         mut cnt := 0
         mut dummy := 0
-        while cur < le and cnt < qmax and _rx_atom_match(pat, pi, ptr_read_u8(ptr_add(buf, cur)) & 255, icase, dummy) == 1:
+        while cur < le and cnt < qmax and _rx_atom_match(pat, pi, ptr_read_u8(ptr_add(buf, cur)) & 255, icase, multiline, dummy) == 1:
             cur = cur + 1
             cnt = cnt + 1
         if cnt < qmin:
@@ -466,25 +485,30 @@ fn _rx_match_here(buf: ptr, ls: int, le: int, pos: int, pat: string, pi: int, ic
         if lazy == 1:
             mut k := pos + qmin
             while k <= cur:
-                if _rx_match_here(buf, ls, le, k, pat, rest_pi, icase, end_pos) == 1:
+                if _rx_match_here(buf, ls, le, k, pat, rest_pi, icase, multiline, cap_s, cap_e, cap_idx, steps, end_pos) == 1:
                     return 1
                 k = k + 1
             return 0
         mut k := cur
         min_k := pos + qmin
         while k >= min_k:
-            if _rx_match_here(buf, ls, le, k, pat, rest_pi, icase, end_pos) == 1:
+            if _rx_match_here(buf, ls, le, k, pat, rest_pi, icase, multiline, cap_s, cap_e, cap_idx, steps, end_pos) == 1:
                 return 1
             k = k - 1
         return 0
 
     if pos < le:
         mut next_pi := pi
-        if _rx_atom_match(pat, pi, ptr_read_u8(ptr_add(buf, pos)) & 255, icase, next_pi) == 1:
-            return _rx_match_here(buf, ls, le, pos + 1, pat, next_pi, icase, end_pos)
+        if _rx_atom_match(pat, pi, ptr_read_u8(ptr_add(buf, pos)) & 255, icase, multiline, next_pi) == 1:
+            return _rx_match_here(buf, ls, le, pos + 1, pat, next_pi, icase, multiline, cap_s, cap_e, cap_idx, steps, end_pos)
     return 0
 
-fn cg_find_regex_ptr(buf: ptr, ls: int, le: int, pat: string, icase: int, word_only: int, start_off: int, &m_start: int, &m_end: int) -> int:
+fn cg_find_regex_caps(buf: ptr, ls: int, le: int, pat: string, icase: int, multiline: int, word_only: int, start_off: int, &m_start: int, &m_end: int, &cap_s: vector[int], &cap_e: vector[int]) -> int:
+    mut ci := 0
+    while ci < 10:
+        cap_s[(ci)] = -1
+        cap_e[(ci)] = -1
+        ci = ci + 1
     alts := _rx_split_alts(pat)
     if list_size(alts) > 1:
         mut best_s := le + 1
@@ -493,32 +517,54 @@ fn cg_find_regex_ptr(buf: ptr, ls: int, le: int, pat: string, icase: int, word_o
         while ai < list_size(alts):
             mut ts := 0
             mut te := 0
-            if cg_find_regex_ptr(buf, ls, le, alts[(ai)], icase, word_only, start_off, ts, te) == 1:
+            tcs := vector[int]()
+            tce := vector[int]()
+            mut k := 0
+            while k < 10:
+                list_push(tcs, -1)
+                list_push(tce, -1)
+                k = k + 1
+            if cg_find_regex_caps(buf, ls, le, alts[(ai)], icase, multiline, word_only, start_off, ts, te, tcs, tce) == 1:
                 if ts < best_s:
                     best_s = ts
                     best_e = te
+                    k = 0
+                    while k < 10:
+                        cap_s[(k)] = tcs[(k)]
+                        cap_e[(k)] = tce[(k)]
+                        k = k + 1
             ai = ai + 1
         if best_s <= le:
             m_start = best_s
             m_end = best_e
+            cap_s[(0)] = best_s
+            cap_e[(0)] = best_e
             return 1
         return 0
 
     if len(pat) > 0 and byte_at(pat, 0) == 94:
-        if start_off > ls:
-            return 0
-        mut ep := ls
-        if _rx_match_here(buf, ls, le, ls, pat, 1, icase, ep) == 1:
-            if word_only == 0 or ((ep == le or cg_is_word_char(ptr_read_u8(ptr_add(buf, ep)) & 255) == 0)):
-                m_start = ls
-                m_end = ep
-                return 1
+        mut pos := start_off
+        while pos <= le:
+            if pos == ls or (multiline == 1 and pos > ls and (ptr_read_u8(ptr_add(buf, pos - 1)) & 255) == 10):
+                mut ep := pos
+                mut steps := 0
+                if _rx_match_here(buf, ls, le, pos, pat, 1, icase, multiline, cap_s, cap_e, 1, steps, ep) == 1:
+                    if word_only == 0 or (ep == le or cg_is_word_char(ptr_read_u8(ptr_add(buf, ep)) & 255) == 0):
+                        m_start = pos
+                        m_end = ep
+                        cap_s[(0)] = pos
+                        cap_e[(0)] = ep
+                        return 1
+            if multiline == 0:
+                break
+            pos = pos + 1
         return 0
 
     mut pos := start_off
     while pos <= le:
         mut ep := pos
-        if _rx_match_here(buf, ls, le, pos, pat, 0, icase, ep) == 1:
+        mut steps := 0
+        if _rx_match_here(buf, ls, le, pos, pat, 0, icase, multiline, cap_s, cap_e, 1, steps, ep) == 1:
             mut wok := 1
             if word_only == 1:
                 if pos > ls and cg_is_word_char(ptr_read_u8(ptr_add(buf, pos - 1)) & 255) == 1:
@@ -528,6 +574,8 @@ fn cg_find_regex_ptr(buf: ptr, ls: int, le: int, pat: string, icase: int, word_o
             if wok == 1:
                 m_start = pos
                 m_end = ep
+                cap_s[(0)] = pos
+                cap_e[(0)] = ep
                 return 1
         pos = pos + 1
     return 0

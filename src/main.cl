@@ -2,10 +2,11 @@
 
 import std.sysutil
 import std.strings
+import std.compress
 import src.grep_engine
 
 fn print_usage():
-    put "cluster-grep 1.1.0 - Zero-Dependency Pure-Cluster Fast Code Search (rg-compatible)"
+    put "cluster-grep 1.2.0 - Zero-Dependency Pure-Cluster Fast Code Search (rg-compatible)"
     put ""
     put "USAGE:"
     put "  cluster-grep [OPTIONS] <PATTERN> [PATH...]"
@@ -15,7 +16,7 @@ fn print_usage():
     put "OPTIONS:"
     put "  -e, --regexp <PAT>          Add search pattern (repeatable)"
     put "  -f, --file <FILE>           Read patterns (one per line) from file"
-    put "  -r, --replace <TEXT>        Replace matches in output ($0 = full match)"
+    put "  -r, --replace <TEXT>        Replace matches ($0 = full match, $1..$9 = captures)"
     put "  --write                     Apply -r replacement in-place to matched files"
     put "  -i, --ignore-case           Case-insensitive search"
     put "  -s, --case-sensitive        Case-sensitive search (overrides -i / -S)"
@@ -23,6 +24,8 @@ fn print_usage():
     put "  -F, --fixed-strings         Treat pattern(s) as literal strings (BMH fast path)"
     put "  -w, --word-regexp           Match whole words only"
     put "  -v, --invert-match          Select non-matching lines"
+    put "  -U, --multiline             Enable multiline matching across \\n"
+    put "  -z, --search-zip            Decompress and search .gz files"
     put "  -n, --line-number           Show line numbers"
     put "  -H, --with-filename         Print filename for each match"
     put "  --no-filename               Suppress filename prefix"
@@ -40,7 +43,7 @@ fn print_usage():
     put "  --max-filesize <SIZE>       Skip files larger than SIZE (e.g. 500K, 10M)"
     put "  -a, --text                  Search binary files as text"
     put "  --hidden                    Search hidden files and directories"
-    put "  --no-ignore                 Do not skip .gitignore / .git / node_modules"
+    put "  --no-ignore                 Do not skip .gitignore / .rgignore / .git / node_modules"
     put "  -u / -uu / -uuu             Unrestricted level (1=no-ignore, 2=+hidden, 3=+binary)"
     put "  --sort path                 Sort discovered files by path"
     put "  --files                     List searchable files without searching"
@@ -175,11 +178,10 @@ fn cg_is_default_ignored(name: string) -> int:
         return 1
     return 0
 
-fn cg_load_gitignore(dir_path: string, &pats: vector[string]):
-    gi := dir_path + "/.gitignore"
-    if file_exists(gi) == 0:
+fn cg_load_ignore_file(ig_path: string, &pats: vector[string]):
+    if file_exists(ig_path) == 0:
         return
-    raw := file_read(gi)
+    raw := file_read(ig_path)
     mut ls := 0
     mut i := 0
     n := len(raw)
@@ -197,15 +199,25 @@ fn cg_load_gitignore(dir_path: string, &pats: vector[string]):
                     list_push(pats, p)
         i = i + 1
 
+fn cg_load_ignores(dir_path: string, &pats: vector[string]):
+    cg_load_ignore_file(dir_path + "/.gitignore", pats)
+    cg_load_ignore_file(dir_path + "/.rgignore", pats)
+
+// Last matching ignore rule wins (supports !negation rules)
 fn cg_matches_ignore(name: string, rel: string, &pats: vector[string]) -> int:
+    mut ignored := 0
     mut i := 0
     while i < list_size(pats):
         p := pats[(i)]
-        if byte_at(p, 0) != 33:
+        if len(p) > 0 and byte_at(p, 0) == 33:
+            neg_p := substring(p, 1, len(p) - 1)
+            if cg_glob_match(neg_p, name) == 1 or cg_glob_match(neg_p, rel) == 1:
+                ignored = 0
+        else:
             if cg_glob_match(p, name) == 1 or cg_glob_match(p, rel) == 1:
-                return 1
+                ignored = 1
         i = i + 1
-    return 0
+    return ignored
 
 fn cg_file_allowed(name: string, rel: string, &globs: vector[string], &inc_types: vector[string], &exc_types: vector[string]) -> int:
     mut ti := 0
@@ -250,7 +262,7 @@ fn cg_collect_files(path: string, hidden: int, no_ignore: int, &globs: vector[st
             list_push(local_ig, ig_pats[(ki)])
             ki = ki + 1
         if no_ignore == 0:
-            cg_load_gitignore(path, local_ig)
+            cg_load_ignores(path, local_ig)
         entries := fs_list_dir(path)
         mut i := 0
         while i < len(entries):
@@ -290,7 +302,15 @@ fn cg_sort_strings(&arr: vector[string]):
         arr[(j + 1)] = key
         i = i + 1
 
-fn cg_find_any_pat(buf: ptr, ls: int, le: int, &pats: vector[string], &is_rx: vector[int], &icases: vector[int], &skips: vector[vector[int]], word_only: int, off: int, &ms: int, &me: int) -> int:
+fn cg_new_caps() -> vector[int]:
+    c := vector[int]()
+    mut i := 0
+    while i < 10:
+        list_push(c, -1)
+        i = i + 1
+    return c
+
+fn cg_find_any_pat(buf: ptr, ls: int, le: int, &pats: vector[string], &is_rx: vector[int], &icases: vector[int], &skips: vector[vector[int]], multiline: int, word_only: int, off: int, &ms: int, &me: int, &cap_s: vector[int], &cap_e: vector[int]) -> int:
     mut best_s := le + 1
     mut best_e := le + 1
     np := list_size(pats)
@@ -299,13 +319,23 @@ fn cg_find_any_pat(buf: ptr, ls: int, le: int, &pats: vector[string], &is_rx: ve
         mut ts := 0
         mut te := 0
         mut hit := 0
+        tcs := cg_new_caps()
+        tce := cg_new_caps()
         if is_rx[(pi)] == 1:
-            hit = cg_find_regex_ptr(buf, ls, le, pats[(pi)], icases[(pi)], word_only, off, ts, te)
+            hit = cg_find_regex_caps(buf, ls, le, pats[(pi)], icases[(pi)], multiline, word_only, off, ts, te, tcs, tce)
         else:
             hit = cg_find_literal_bmh(buf, ls, le, pats[(pi)], skips[(pi)], icases[(pi)], word_only, off, ts, te)
+            if hit == 1:
+                tcs[(0)] = ts
+                tce[(0)] = te
         if hit == 1 and (ts < best_s or (ts == best_s and te > best_e)):
             best_s = ts
             best_e = te
+            mut k := 0
+            while k < 10:
+                cap_s[(k)] = tcs[(k)]
+                cap_e[(k)] = tce[(k)]
+                k = k + 1
         pi = pi + 1
     if best_s <= le:
         ms = best_s
@@ -313,33 +343,43 @@ fn cg_find_any_pat(buf: ptr, ls: int, le: int, &pats: vector[string], &is_rx: ve
         return 1
     return 0
 
-fn cg_expand_repl(repl: string, full_match: string) -> string:
+fn cg_expand_repl(buf: ptr, repl: string, &cap_s: vector[int], &cap_e: vector[int]) -> string:
     mut out := ""
     mut i := 0
     n := len(repl)
     while i < n:
-        if byte_at(repl, i) == 36 and i + 1 < n and byte_at(repl, i + 1) == 48:
-            out = out + full_match
-            i = i + 2
+        if byte_at(repl, i) == 36 and i + 1 < n:
+            d := byte_at(repl, i + 1)
+            if d >= 48 and d <= 57:
+                idx := d - 48
+                cs := cap_s[(idx)]
+                ce := cap_e[(idx)]
+                if cs >= 0 and ce >= cs:
+                    out = out + cg_ptr_slice_str(buf, cs, ce)
+                i = i + 2
+            else:
+                out = out + substring(repl, i, 1)
+                i = i + 1
         else:
             out = out + substring(repl, i, 1)
             i = i + 1
     return out
 
-fn cg_format_line(buf: ptr, ls: int, le: int, &pats: vector[string], &is_rx: vector[int], &icases: vector[int], &skips: vector[vector[int]], word_only: int, use_color: int, has_repl: int, repl: string) -> string:
+fn cg_format_line(buf: ptr, ls: int, le: int, &pats: vector[string], &is_rx: vector[int], &icases: vector[int], &skips: vector[vector[int]], multiline: int, word_only: int, use_color: int, has_repl: int, repl: string) -> string:
     if use_color == 0 and has_repl == 0:
         return cg_ptr_slice_str(buf, ls, le)
     esc := cg_esc()
     mut out := ""
     mut cur := ls
+    cap_s := cg_new_caps()
+    cap_e := cg_new_caps()
     while cur <= le:
         mut ms := 0
         mut me := 0
-        if cg_find_any_pat(buf, ls, le, pats, is_rx, icases, skips, word_only, cur, ms, me) == 1 and me > ms:
+        if cg_find_any_pat(buf, ls, le, pats, is_rx, icases, skips, multiline, word_only, cur, ms, me, cap_s, cap_e) == 1 and me > ms:
             if ms > cur:
                 out = out + cg_ptr_slice_str(buf, cur, ms)
-            mtxt := cg_ptr_slice_str(buf, ms, me)
-            rep_txt := if has_repl == 1: cg_expand_repl(repl, mtxt) else: mtxt
+            rep_txt := if has_repl == 1: cg_expand_repl(buf, repl, cap_s, cap_e) else: cg_ptr_slice_str(buf, ms, me)
             if use_color == 1:
                 out = out + esc + "[1;31m" + rep_txt + esc + "[0m"
             else:
@@ -351,17 +391,113 @@ fn cg_format_line(buf: ptr, ls: int, le: int, &pats: vector[string], &is_rx: vec
         out = out + cg_ptr_slice_str(buf, cur, le)
     return out
 
-fn cg_search_file(path: string, &pats: vector[string], &is_rx: vector[int], &icases: vector[int], &skips: vector[vector[int]], word_only: int, invert: int, show_fname: int, show_lnum: int, heading: int, count_only: int, files_only: int, only_matching: int, quiet: int, max_count: int, max_bytes: int, ctx_before: int, ctx_after: int, allow_bin: int, json_out: int, use_color: int, has_repl: int, repl: string, write_inplace: int, &total_bytes: int, &total_matches: int) -> int:
+fn cg_decompress_gz_ptr(raw_buf: ptr, raw_len: int, &out_len: int) -> ptr:
+    gz := vector[int]()
+    mut i := 0
+    while i < raw_len:
+        list_push(gz, ptr_read_u8(ptr_add(raw_buf, i)) & 255)
+        i = i + 1
+    dec := gzip_decompress(gz)
+    dn := list_size(dec)
+    if dn == 0:
+        out_len = 0
+        return null
+    dbuf := mem_alloc(dn + 4)
+    mut j := 0
+    while j < dn:
+        ptr_write_u8(ptr_add(dbuf, j), dec[(j)] & 255)
+        j = j + 1
+    out_len = dn
+    return dbuf
+
+fn cg_line_col_at(buf: ptr, offset: int, &out_line: int, &out_col: int):
+    mut line := 1
+    mut ls := 0
+    mut i := 0
+    while i < offset:
+        if (ptr_read_u8(ptr_add(buf, i)) & 255) == 10:
+            line = line + 1
+            ls = i + 1
+        i = i + 1
+    out_line = line
+    out_col = (offset - ls) + 1
+
+fn cg_search_file(path: string, &pats: vector[string], &is_rx: vector[int], &icases: vector[int], &skips: vector[vector[int]], multiline: int, search_zip: int, word_only: int, invert: int, show_fname: int, show_lnum: int, heading: int, count_only: int, files_only: int, only_matching: int, quiet: int, max_count: int, max_bytes: int, ctx_before: int, ctx_after: int, allow_bin: int, json_out: int, use_color: int, has_repl: int, repl: string, write_inplace: int, &total_bytes: int, &total_matches: int) -> int:
     mut n := 0
     mut ok := 0
     mut too_big := 0
-    buf := cg_read_file_ptr(path, max_bytes, n, ok, too_big)
+    mut buf := cg_read_file_ptr(path, max_bytes, n, ok, too_big)
     if ok == 0 or buf == null:
         return 0
+    if search_zip == 1 and n >= 2 and (ptr_read_u8(buf) & 255) == 31 and (ptr_read_u8(ptr_add(buf, 1)) & 255) == 139:
+        mut dn := 0
+        dbuf := cg_decompress_gz_ptr(buf, n, dn)
+        mem_free(buf)
+        if dbuf == null:
+            return 0
+        buf = dbuf
+        n = dn
     total_bytes = total_bytes + n
     if allow_bin == 0 and cg_is_binary_ptr(buf, n) == 1:
         mem_free(buf)
         return 0
+
+    // Multiline mode (-U)
+    if multiline == 1:
+        mut cur := 0
+        mut file_matches := 0
+        cap_s := cg_new_caps()
+        cap_e := cg_new_caps()
+        mut new_content := ""
+        mut last_cp := 0
+        while cur <= n:
+            if max_count > 0 and file_matches >= max_count:
+                break
+            mut ms := 0
+            mut me := 0
+            if cg_find_any_pat(buf, 0, n, pats, is_rx, icases, skips, 1, word_only, cur, ms, me, cap_s, cap_e) == 1 and me > ms:
+                file_matches = file_matches + 1
+                total_matches = total_matches + 1
+                if quiet == 1:
+                    mem_free(buf)
+                    return 1
+                mut lno := 1
+                mut cno := 1
+                cg_line_col_at(buf, ms, lno, cno)
+                mtxt := cg_ptr_slice_str(buf, ms, me)
+                if write_inplace == 1 and has_repl == 1 and path != "-":
+                    if ms > last_cp:
+                        new_content = new_content + cg_ptr_slice_str(buf, last_cp, ms)
+                    new_content = new_content + cg_expand_repl(buf, repl, cap_s, cap_e)
+                    last_cp = me
+                elif files_only == 0 and count_only == 0:
+                    if json_out == 1:
+                        put "{\"file\":\"" + cg_json_escape(path) + "\",\"line\":" + str(lno) + ",\"col\":" + str(cno) + ",\"text\":\"" + cg_json_escape(mtxt) + "\"}"
+                    else:
+                        mut pref := ""
+                        if show_fname == 1:
+                            pref = path + ":"
+                        if show_lnum == 1:
+                            pref = pref + str(lno) + ":"
+                        out_txt := if has_repl == 1: cg_expand_repl(buf, repl, cap_s, cap_e) else: mtxt
+                        put pref + out_txt
+                cur = me
+            else:
+                break
+        if write_inplace == 1 and has_repl == 1 and file_matches > 0 and path != "-":
+            if last_cp < n:
+                new_content = new_content + cg_ptr_slice_str(buf, last_cp, n)
+            cg_write_str_file(path, new_content)
+        if file_matches > 0:
+            if files_only == 1:
+                put path
+            elif count_only == 1:
+                if show_fname == 1:
+                    put path + ":" + str(file_matches)
+                else:
+                    put str(file_matches)
+        mem_free(buf)
+        return file_matches
 
     lstarts := vector[int]()
     lends := vector[int]()
@@ -382,6 +518,8 @@ fn cg_search_file(path: string, &pats: vector[string], &is_rx: vector[int], &ica
     nlines := list_size(lstarts)
     is_match := vector[int]()
     first_col := vector[int]()
+    cap_s := cg_new_caps()
+    cap_e := cg_new_caps()
     mut li := 0
     mut file_matches := 0
     while li < nlines:
@@ -391,7 +529,7 @@ fn cg_search_file(path: string, &pats: vector[string], &is_rx: vector[int], &ica
         mut me := 0
         mut hit := 0
         if max_count <= 0 or file_matches < max_count:
-            hit = cg_find_any_pat(buf, s, e, pats, is_rx, icases, skips, word_only, s, ms, me)
+            hit = cg_find_any_pat(buf, s, e, pats, is_rx, icases, skips, 0, word_only, s, ms, me, cap_s, cap_e)
             if invert == 1:
                 hit = if hit == 1: 0 else: 1
                 ms = s
@@ -417,7 +555,7 @@ fn cg_search_file(path: string, &pats: vector[string], &is_rx: vector[int], &ica
             s := lstarts[(li)]
             e := lends[(li)]
             if is_match[(li)] == 1 and invert == 0:
-                new_content = new_content + cg_format_line(buf, s, e, pats, is_rx, icases, skips, word_only, 0, 1, repl) + "\n"
+                new_content = new_content + cg_format_line(buf, s, e, pats, is_rx, icases, skips, 0, word_only, 0, 1, repl) + "\n"
             else:
                 new_content = new_content + cg_ptr_slice_str(buf, s, e) + "\n"
             li = li + 1
@@ -475,7 +613,7 @@ fn cg_search_file(path: string, &pats: vector[string], &is_rx: vector[int], &ica
                 while cur <= e:
                     mut ms := 0
                     mut me := 0
-                    if cg_find_any_pat(buf, s, e, pats, is_rx, icases, skips, word_only, cur, ms, me) == 1 and me > ms:
+                    if cg_find_any_pat(buf, s, e, pats, is_rx, icases, skips, 0, word_only, cur, ms, me, cap_s, cap_e) == 1 and me > ms:
                         mut pref := ""
                         if show_fname == 1 and heading == 0:
                             pref = path + ":"
@@ -492,7 +630,7 @@ fn cg_search_file(path: string, &pats: vector[string], &is_rx: vector[int], &ica
                     pref = path + sep
                 if show_lnum == 1:
                     pref = pref + str(li + 1) + sep
-                txt := if is_match[(li)] == 1 and invert == 0: cg_format_line(buf, s, e, pats, is_rx, icases, skips, word_only, use_color, has_repl, repl) else: cg_ptr_slice_str(buf, s, e)
+                txt := if is_match[(li)] == 1 and invert == 0: cg_format_line(buf, s, e, pats, is_rx, icases, skips, 0, word_only, use_color, has_repl, repl) else: cg_ptr_slice_str(buf, s, e)
                 put pref + txt
         li = li + 1
 
@@ -504,7 +642,7 @@ fn main() -> int:
         print_usage()
         return 0
     if sys_arg_has("-V") == 1 or sys_arg_has("--version") == 1:
-        put "cluster-grep 1.1.0 (pure Cluster)"
+        put "cluster-grep 1.2.0 (pure Cluster)"
         return 0
     if sys_arg_has("--type-list") == 1:
         cg_print_types()
@@ -514,6 +652,8 @@ fn main() -> int:
     mut fixed_str := 0
     mut word_only := 0
     mut invert := 0
+    mut multiline := 0
+    mut search_zip := 0
     mut show_lnum := -1
     mut fname_mode := -1
     mut heading := 0
@@ -559,6 +699,10 @@ fn main() -> int:
             word_only = 1
         elif a == "-v" or a == "--invert-match":
             invert = 1
+        elif a == "-U" or a == "--multiline":
+            multiline = 1
+        elif a == "-z" or a == "--search-zip":
+            search_zip = 1
         elif a == "-n" or a == "--line-number":
             show_lnum = 1
         elif a == "-H" or a == "--with-filename":
@@ -730,7 +874,6 @@ fn main() -> int:
         list_push(raw_pats, pos[(0)])
         path_start = 1
 
-    // Precompute per-pattern regex flag, case-sensitivity, and BMH skip table
     is_rx := vector[int]()
     icases := vector[int]()
     skips := vector[vector[int]]()
@@ -791,7 +934,7 @@ fn main() -> int:
     mut files_matched := 0
     mut fi := 0
     while fi < list_size(files):
-        m := cg_search_file(files[(fi)], raw_pats, is_rx, icases, skips, word_only, invert, show_fname, show_lnum, heading, count_only, files_only, only_matching, quiet, max_count, max_bytes, ctx_before, ctx_after, allow_bin, json_out, use_color, has_repl, repl, write_inplace, total_bytes, total_matches)
+        m := cg_search_file(files[(fi)], raw_pats, is_rx, icases, skips, multiline, search_zip, word_only, invert, show_fname, show_lnum, heading, count_only, files_only, only_matching, quiet, max_count, max_bytes, ctx_before, ctx_after, allow_bin, json_out, use_color, has_repl, repl, write_inplace, total_bytes, total_matches)
         if m > 0:
             files_matched = files_matched + 1
             if quiet == 1:

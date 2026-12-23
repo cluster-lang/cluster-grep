@@ -7,9 +7,9 @@ A zero-dependency, pure-Cluster fast code search, regex, and replace CLI (`ripgr
 
 ## Features
 - **Boyer-Moore-Horspool & Pointer Engine:** Reads files into reusable heap `ptr` buffers (`fopen`/`fread`) with BMH bad-character skip tables for fixed strings.
-- **Advanced Regex Engine:** Supports `^`, `$`, `.`, `*`, `+`, `?`, lazy `*?`/`+?`/`??`, counted `{m}`/`{m,n}`/`{m,}` quantifiers, `[...]`/`[^...]`, `\d`, `\w`, `\s`, `\b`, and `(a|b)` alternation.
-- **Multi-Pattern & Search-and-Replace:** `-e <pat>` (repeatable), `-f <patterns.txt>`, `-r <replacement>` (`$0` = full match), and `--write` for in-place replacement.
-- **Smart Filtering & Language Types:** `-t <type>` / `-T <type>` (`--type-list`: `cl`, `rust`, `py`, `js`, `ts`, `c`, `cpp`, `go`, `sql`, `md`, `json`, `yaml`, `toml`, `html`, `css`, `sh`), `-g <glob>`, `--max-filesize <N|K|M>`, `.gitignore` + `.git`/`node_modules`/`target` skipping, and `-u`/`-uu`/`-uuu`.
+- **Bounded Regex & Capture Groups:** Supports `^`, `$`, `.`, `*`, `+`, `?`, lazy `*?`/`+?`/`??`, counted `{m}`/`{m,n}`/`{m,}` quantifiers, `[...]`/`[^...]`, `\d`, `\w`, `\s`, `\b`, `(a|b)` alternation, `$1..$9` capture groups, and ReDoS backtracking step guards.
+- **Multi-Pattern, Multiline, Gzip & Replace:** `-e <pat>`, `-f <patterns.txt>`, `-U/--multiline`, `-z/--search-zip` (`.gz` decompression via `std.compress`), `-r <replacement>` (`$0`, `$1..$9`), and `--write` in-place replacement.
+- **Smart Filtering & Language Types:** `-t <type>` / `-T <type>` (`--type-list`), `-g <glob>`, `--max-filesize <N|K|M>`, `.gitignore` (with `!negation`) + `.rgignore` + `.git`/`node_modules`/`target` skipping, and `-u`/`-uu`/`-uuu`.
 - **Smart-Case & Rich Output:** `-S/--smart-case`, `-i`, `-s`, `-w`, `-v`, `-m <max>`, `--heading`, `-A`/`-B`/`-C` context, `-o`, `-c`, `-l`, `-q`, `--sort path`, `--json`, `--stats`, `--files`, ANSI color, and `stdin` pipe support.
 - **Multi-OS Zero-Dependency Binaries:** Prebuilt in `bin/` for Linux (`cluster-grep`), Windows (`cluster-grep.exe`), and macOS ARM64 (`cluster-grep-macos-arm64`).
 

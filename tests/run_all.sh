@@ -113,4 +113,27 @@ fi
 "$BIN" -r "2027-01-01" --write "2026-12-23" "$TMP/src/dates.txt" >/dev/null
 grep -q "2027-01-01" "$TMP/src/dates.txt"
 
+echo "7) Test \$1..\$9 captures, ReDoS guard, .gitignore !negation, .rgignore, -U multiline, -z gzip"
+printf "port=8080\n" > "$TMP/src/kv.txt"
+"$BIN" -r '$2:$1' '(\w+)=(\d+)' "$TMP/src/kv.txt" | grep -q "8080:port"
+
+printf "aaaaaaaaaaaaaaaaaaaaaaaaaa\n" > "$TMP/src/redos.txt"
+"$BIN" '(a+)+b' "$TMP/src/redos.txt" >/dev/null 2>&1 || true
+
+printf "!keep.log\n" >> "$TMP/.gitignore"
+printf "keep me\n" > "$TMP/keep.log"
+"$BIN" "keep me" "$TMP" | grep -q "keep.log"
+printf "*.tmp\n" > "$TMP/.rgignore"
+printf "skip rgignore\n" > "$TMP/x.tmp"
+if "$BIN" "skip rgignore" "$TMP" >/dev/null 2>&1; then
+    echo "FAIL: .rgignore should skip x.tmp"
+    exit 1
+fi
+
+printf "alpha_start\nbeta_end\n" > "$TMP/src/multi.txt"
+"$BIN" -U "alpha_start\nbeta_end" "$TMP/src/multi.txt" | grep -q "alpha_start"
+
+printf "compressed needle line\n" | gzip -c > "$TMP/src/data.txt.gz"
+"$BIN" -z "needle" "$TMP/src/data.txt.gz" | grep -q "compressed needle line"
+
 echo "ALL CLUSTER-GREP TESTS PASSED!"
