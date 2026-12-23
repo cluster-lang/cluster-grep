@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="$ROOT/bin/cluster-grep"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+echo "1) Verify --static-rt (zero libcluster_rt.so dependency)"
+if ldd "$BIN" | grep -q "libcluster_rt"; then
+    echo "FAIL: expected --static-rt binary without libcluster_rt.so"
+    exit 1
+fi
+
+mkdir -p "$TMP/src" "$TMP/.hidden" "$TMP/ignored_dir"
+cat > "$TMP/.gitignore" << 'EOF'
+*.log
+ignored_dir/
+EOF
+
+cat > "$TMP/src/app.cl" << 'EOF'
+fn hello_world():
+    put "Hello Cluster"
+    count := 42
+    total := 100
+fn helper_fn():
+    return 7
+EOF
+
+cat > "$TMP/src/notes.txt" << 'EOF'
+TODO: optimize parser
+Line before
+TARGET_WORD match here
+Line after
+word_partial should not trigger whole-word
+EOF
+
+printf "ignored log TODO\n" > "$TMP/debug.log"
+printf "ignored dir TODO\n" > "$TMP/ignored_dir/x.txt"
+printf "hidden TODO\n" > "$TMP/.hidden/secret.txt"
+printf "binary\x00TODO_BIN\n" > "$TMP/data.bin"
+
+echo "2) Test literal search, -i, -w, -v, -c, -l, -o, -C context"
+"$BIN" "Hello Cluster" "$TMP" | grep -q "src/app.cl:2:    put \"Hello Cluster\""
+"$BIN" -i "hello cluster" "$TMP" | grep -q "src/app.cl:2:"
+"$BIN" -w "word_part" "$TMP/src/notes.txt" >/dev/null && { echo "FAIL: -w matched word_partial"; exit 1; } || true
+"$BIN" -w "match" "$TMP/src/notes.txt" | grep -q "TARGET_WORD match here"
+test "$("$BIN" -c "fn " "$TMP/src/app.cl")" = "2"
+"$BIN" -l "TODO" "$TMP" | grep -q "src/notes.txt"
+"$BIN" -o "[0-9]+" "$TMP/src/app.cl" | grep -q "^3:42$"
+"$BIN" -C 1 "TARGET_WORD" "$TMP/src/notes.txt" | grep -q "Line before"
+"$BIN" -C 1 "TARGET_WORD" "$TMP/src/notes.txt" | grep -q "Line after"
+"$BIN" -v "TARGET_WORD" "$TMP/src/notes.txt" | grep -q "Line before"
+
+echo "3) Test regex (^, \w, alternation a|b)"
+"$BIN" "^fn \w+" "$TMP/src/app.cl" | grep -q "fn hello_world"
+"$BIN" "(hello_world|helper_fn)" "$TMP/src/app.cl" | grep -q "fn helper_fn"
+
+echo "4) Test .gitignore, --no-ignore, --hidden, -g glob, binary skip & -a"
+if "$BIN" "TODO" "$TMP" | grep -q "debug.log"; then
+    echo "FAIL: .gitignore should skip debug.log"
+    exit 1
+fi
+"$BIN" --no-ignore "TODO" "$TMP" | grep -q "debug.log"
+"$BIN" --hidden "TODO" "$TMP" | grep -q ".hidden/secret.txt"
+if "$BIN" "TODO" "$TMP" -g "*.cl" | grep -q "notes.txt"; then
+    echo "FAIL: -g *.cl should exclude notes.txt"
+    exit 1
+fi
+if "$BIN" "TODO_BIN" "$TMP/data.bin" >/dev/null 2>&1; then
+    echo "FAIL: binary file should be skipped by default"
+    exit 1
+fi
+"$BIN" -a "TODO_BIN" "$TMP/data.bin" | grep -q "TODO_BIN"
+
+echo "5) Test --json, --stats, --files, stdin pipe"
+"$BIN" --json "TARGET_WORD" "$TMP/src/notes.txt" | grep -q '"line":3,"col":1'
+"$BIN" --stats "TARGET_WORD" "$TMP/src/notes.txt" | grep -q "1 matches in 1 files"
+"$BIN" --files "$TMP" | grep -q "src/app.cl"
+printf "alpha\nbeta\ngamma\n" | "$BIN" "beta" | grep -q "^beta$"
+
+echo "ALL CLUSTER-GREP TESTS PASSED!"
